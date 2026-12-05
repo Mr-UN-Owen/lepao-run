@@ -34,12 +34,12 @@ import random
 REALISM = {
     "speed_jitter_pct": 6.0,      # 配速波动 ±6%
     "sample_hz": 1.0,             # 1 秒一个点
-    "gps_noise_m": 1.2,           # GPS 漂移（米），不能与点间距同量级
+    "gps_noise_m": 0.8,           # GPS 漂移（米），不能与点间距同量级
     "warmup_s": 45.0,             # 起步渐变
     "cooldown_s": 20.0,           # 收尾渐变
     "pause_probability": 0.65,    # 中途出现停顿的概率
     "pause_seconds": (2, 7),      # 单次停顿时长范围
-    "lap_drift_m": 1.6,           # 每圈横向漂移
+    "lap_drift_m": 0.8,           # 每圈横向漂移
     "stride_m": 1.15,             # 步幅（米/步），用于把速度换成步频
     "cadence_min": 150,           # 步频下限（步/分）
     "cadence_max": 190,           # 步频上限

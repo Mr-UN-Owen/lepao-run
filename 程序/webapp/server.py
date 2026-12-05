@@ -653,21 +653,26 @@ def haversine_m(lat1, lng1, lat2, lng2):
 
 
 def _stadium_loop(points, perimeter_m=420.0):
-    """生成一条**必然经过所有打卡点**的闭合路径（椭圆/圆）。
+    """生成一条**经过所有打卡点、形状像操场跑道**的闭合路径。
 
-    为什么不用 run.bupt.app 那套固定 R=40.82 的跑道模型：
-    那套把打卡点当作"直道两端"，弯道半径写死 40.82 米——两点相距很远时没问题，
-    但新学校两个打卡点常常靠得很近（比如都在同一个看台上），A=Wt/2 很小、
-    R 却不变，轨迹就从打卡点旁边 40 米外绕过去了，判定半径内一个点都覆盖不到。
+    几何（体育场 / stadium）：
 
-    现在的做法：
-      · 圆心/中心 = 打卡点质心
-      · 长轴 = 最远两点的方向，长半轴 a = 两点距离/2 + 12 m（把点包在轨迹上）
-      · 短半轴 b 由目标周长反推（π(a+b) ≈ 周长）
-      · 单点：直接画圆
-    这样椭圆长轴两端距离打卡点约 12 米，稳在判定半径内。
+        直道A（经过打卡点）：P1 ────────── P2        y = 0
+        弯道1：以 (d, W/2) 为圆心、W/2 为半径的半圆，从 (d,0) 绕到 (d,W)
+        直道B（平行）：        x 从 d 回到 0            y = W
+        弯道2：以 (0, W/2) 为圆心、W/2 为半径的半圆，从 (0,W) 绕回 (0,0)
 
-    返回 (loop, acc, per)：loop 为闭合路径的经纬度点，acc 为累积弧长，per 为周长。
+    周长 = 2d + πW  →  W = max((目标周长 - 2d)/π, 25)
+
+    这样：
+      · P1、P2 直接落在直道A上（距离 0，不是"旁边几十米"）
+      · 形状是标准两条直道 + 两个半圆弯道，和真实操场一致
+      · 宽度 W 由目标周长反推，跑道宽窄自适应
+
+    单点：以该点为圆心画圆（半径 ≤30 m）。
+    3 个以上打卡点：退化为"外扩多边形"（每个点都是路径顶点）。
+
+    返回 (loop, acc, per)。
     """
     import math
     if not points:
@@ -679,7 +684,14 @@ def _stadium_loop(points, perimeter_m=420.0):
     Bt = 6371000.0 * math.pi / 180.0
     Vt = Bt * math.cos(math.radians(clat))
 
-    # 单点：圆，半径由周长定，但至少 18 m（保证在判定半径内且形状合理）
+    def to_acc(loop):
+        acc = [0.0]
+        for i in range(1, len(loop)):
+            acc.append(acc[-1] + haversine_m(loop[i - 1][0], loop[i - 1][1],
+                                             loop[i][0], loop[i][1]))
+        return acc
+
+    # ---------- 单点：圆 ----------
     if n == 1:
         r = min(max(perimeter_m / (2.0 * math.pi), 18.0), 30.0)
         loop = []
@@ -688,51 +700,80 @@ def _stadium_loop(points, perimeter_m=420.0):
             ang = 2.0 * math.pi * k / steps
             loop.append((clat + (r * math.sin(ang)) / Bt,
                          clng + (r * math.cos(ang)) / Vt))
-        acc = [0.0]
-        for i in range(1, len(loop)):
-            acc.append(acc[-1] + haversine_m(loop[i - 1][0], loop[i - 1][1],
-                                             loop[i][0], loop[i][1]))
-        acc.append(acc[-1] + haversine_m(loop[-1][0], loop[-1][1],
-                                         loop[0][0], loop[0][1]))
-        return loop + [loop[0]], acc, acc[-1]
+        loop.append(loop[0])
+        acc = to_acc(loop)
+        return loop, acc, acc[-1]
 
-    # 多点：取最远两点定长轴方向
+    # ---------- 两个点：体育场（直道经过两点） ----------
+    if n == 2:
+        p1, p2 = points[0], points[-1]
+        d = haversine_m(p1["lat"], p1["lng"], p2["lat"], p2["lng"])
+        if d < 8.0:                      # 两点几乎重合 → 当作单点处理
+            return _stadium_loop([p1], perimeter_m)
+
+        Ht = (p2["lng"] - p1["lng"]) * Vt
+        Ut = (p2["lat"] - p1["lat"]) * Bt
+        Wl = math.hypot(Ht, Ut) or 1.0
+        ux, uy = Ht / Wl, Ut / Wl        # 直道方向（P1→P2）
+        vx, vy = -uy, ux                 # 垂直方向（指向跑道另一侧）
+
+        # 跑道宽度 W：周长 = 2d + πW
+        Wr = max((perimeter_m - 2.0 * d) / math.pi, 25.0)
+
+        def ll(x, y):
+            """局部坐标 (沿直道 x, 垂直 y) → 经纬度，原点在 P1。"""
+            lat = p1["lat"] + (uy * x + vy * y) / Bt
+            lng = p1["lng"] + (ux * x + vx * y) / Vt
+            return (lat, lng)
+
+        loop = []
+        # 直道A：P1 → P2（y=0，必经两点）
+        steps_a = max(int(d / 5.0), 8)
+        for k in range(steps_a + 1):
+            loop.append(ll(k / steps_a * d, 0.0))
+        # 弯道1：圆心 (d, W/2)，半圆从 (d,0) 到 (d,W)
+        steps_b = 40
+        for k in range(1, steps_b + 1):
+            ang = math.pi * k / steps_b
+            loop.append(ll(d + (Wr / 2.0) * math.sin(ang),
+                           (Wr / 2.0) * (1.0 - math.cos(ang))))
+        # 直道B：P2 → P1（y=W）
+        for k in range(steps_a + 1):
+            loop.append(ll(d - k / steps_a * d, Wr))
+        # 弯道2：圆心 (0, W/2)，半圆从 (0,W) 回到 (0,0)
+        for k in range(1, steps_b):
+            ang = math.pi * k / steps_b
+            loop.append(ll(-(Wr / 2.0) * math.sin(ang),
+                           (Wr / 2.0) * (1.0 + math.cos(ang))))
+        loop.append(loop[0])
+        acc = to_acc(loop)
+        return loop, acc, acc[-1]
+
+    # ---------- 3 个以上：外扩多边形（每点都是顶点） ----------
     best = (0.0, 0, 1)
     for i in range(n):
         for j in range(i + 1, n):
-            d = haversine_m(points[i]["lat"], points[i]["lng"],
-                            points[j]["lat"], points[j]["lng"])
-            if d > best[0]:
-                best = (d, i, j)
-    d, i, j = best
-
-    Ht = (points[j]["lng"] - points[i]["lng"]) * Vt
-    Ut = (points[j]["lat"] - points[i]["lat"]) * Bt
-    W = math.hypot(Ht, Ut) or 1.0
-    ux, uy = Ht / W, Ut / W            # 长轴单位向量（米制）
-
-    # 长半轴：把最远两点包进来，各留 12 m 余量（轨迹从点上/点旁 12 m 内穿过）
-    # 长半轴 = 最远两点的一半距离（椭圆长轴端点正好压在两个打卡点上）
-    # 下限 12 m 是为了避免两点重合时椭圆退化成一条线
-    a = max(d / 2.0, 12.0)
-    # 短半轴：由周长反推（椭圆周长近似 π(a+b)）
+            dd = haversine_m(points[i]["lat"], points[i]["lng"],
+                             points[j]["lat"], points[j]["lng"])
+            if dd > best[0]:
+                best = (dd, i, j)
+    dmax = best[0]
+    a = max(dmax / 2.0, 12.0)
     b = max(perimeter_m / math.pi - a, 20.0)
-
+    Ht = (points[best[2]]["lng"] - points[best[1]]["lng"]) * Vt
+    Ut = (points[best[2]]["lat"] - points[best[1]]["lat"]) * Bt
+    Wl = math.hypot(Ht, Ut) or 1.0
+    ux, uy = Ht / Wl, Ut / Wl
     loop = []
     steps = 200
     for k in range(steps):
         ang = 2.0 * math.pi * k / steps
-        x = a * math.cos(ang)          # 沿长轴
-        y = b * math.sin(ang)          # 垂直长轴
-        lat = clat + (uy * y - ux * x) / Bt
-        lng = clng + (ux * y + uy * x) / Vt
-        loop.append((lat, lng))
+        x = a * math.cos(ang)
+        y = b * math.sin(ang)
+        loop.append((clat + (uy * y - ux * x) / Bt,
+                     clng + (ux * y + uy * x) / Vt))
     loop.append(loop[0])
-
-    acc = [0.0]
-    for i2 in range(1, len(loop)):
-        acc.append(acc[-1] + haversine_m(loop[i2 - 1][0], loop[i2 - 1][1],
-                                         loop[i2][0], loop[i2][1]))
+    acc = to_acc(loop)
     return loop, acc, acc[-1]
 
 
@@ -762,6 +803,7 @@ def build_run(points, target_km, pace, seed=None):
     noise_m = float(realism.REALISM["gps_noise_m"])
     drift_m = float(realism.REALISM["lap_drift_m"])
 
+    nz = [0.0, 0.0]          # 平滑后的 GPS 偏移（米）
     pts = []
     cum = 0.0
     for t, v in enumerate(speeds):
@@ -778,9 +820,13 @@ def build_run(points, target_km, pace, seed=None):
         if drift_m:
             off = drift_m * (((lap % 3) - 1) / 1.5)
             lat += off / 111320.0
-        # GPS 噪声（远小于点间距，否则画出来是锯齿）
-        lat += rnd.uniform(-noise_m, noise_m) / 111320.0
-        lng += rnd.uniform(-noise_m, noise_m) / (111320.0 * _m.cos(_m.radians(lat)))
+        # GPS 噪声：一阶自回归（0.75 保留 + 0.25 新值）
+        # 逐点独立随机会让相邻点跳 ±2*noise，画出来是锯齿；
+        # 真实 GPS 误差有相关性，平滑后轨迹线才是连续的一条。
+        nz[0] = 0.75 * nz[0] + 0.25 * rnd.uniform(-noise_m, noise_m)
+        nz[1] = 0.75 * nz[1] + 0.25 * rnd.uniform(-noise_m, noise_m)
+        lat += nz[0] / 111320.0
+        lng += nz[1] / (111320.0 * _m.cos(_m.radians(lat)))
         pts.append({"a": round(lat, 6), "o": round(lng, 6), "t": t})
         if cum >= target_m:
             break

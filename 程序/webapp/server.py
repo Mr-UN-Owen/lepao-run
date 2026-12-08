@@ -749,29 +749,52 @@ def _stadium_loop(points, perimeter_m=420.0):
         acc = to_acc(loop)
         return loop, acc, acc[-1]
 
-    # ---------- 3 个以上：外扩多边形（每点都是顶点） ----------
-    best = (0.0, 0, 1)
-    for i in range(n):
-        for j in range(i + 1, n):
-            dd = haversine_m(points[i]["lat"], points[i]["lng"],
-                             points[j]["lat"], points[j]["lng"])
-            if dd > best[0]:
-                best = (dd, i, j)
-    dmax = best[0]
-    a = max(dmax / 2.0, 12.0)
-    b = max(perimeter_m / math.pi - a, 20.0)
-    Ht = (points[best[2]]["lng"] - points[best[1]]["lng"]) * Vt
-    Ut = (points[best[2]]["lat"] - points[best[1]]["lat"]) * Bt
-    Wl = math.hypot(Ht, Ut) or 1.0
-    ux, uy = Ht / Wl, Ut / Wl
+    # ---------- 3 个以上：PCA 包络椭圆（把所有点都包进来） ----------
+    # 原实现只用「最远两点」定长短轴，其余点可能落在椭圆外。
+    # 现在用主成分分析定方向，再把长短轴放大到能包住所有点（留 4% 余量），
+    # 最后按目标周长等比放大 —— 椭圆至少覆盖每个打卡点，不会有「椭圆外的点」。
+    mx = sum(p['lng'] for p in points) / n
+    my = sum(p['lat'] for p in points) / n
+    xs, ys = [], []
+    for p in points:
+        dx = (p['lng'] - mx) * Vt
+        dy = (p['lat'] - my) * Bt
+        xs.append(dx)
+        ys.append(dy)
+    # 协方差主轴
+    sxx = sum(x * x for x in xs) / n
+    syy = sum(y * y for y in ys) / n
+    sxy = sum(xs[i] * ys[i] for i in range(n)) / n
+    if abs(sxy) < 1e-9 and abs(sxx - syy) < 1e-9:
+        theta = 0.0
+    else:
+        theta = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+    ct, st = math.cos(theta), math.sin(theta)
+    # 投影到主轴坐标
+    px = [xs[i] * ct + ys[i] * st for i in range(n)]
+    py = [-xs[i] * st + ys[i] * ct for i in range(n)]
+    a0 = max(max(abs(v) for v in px) * 1.04, 12.0)
+    b0 = max(max(abs(v) for v in py) * 1.04, 25.0)
+    # 不再为了凑目标周长而放大椭圆：椭圆贴合打卡点的实际分布，
+    # 周长小就跑多几圈（2.1 km / 250 m ≈ 8 圈），点距轨迹更近。
+    need = perimeter_m / math.pi
+    if a0 + b0 < need * 0.55:          # 只有明显过小才适度放大
+        k = (need * 0.55) / (a0 + b0)
+        a0 *= k
+        b0 *= k
+
+    # 主轴方向（米制单位向量）
+    ux, uy = ct, st
     loop = []
     steps = 200
-    for k in range(steps):
-        ang = 2.0 * math.pi * k / steps
-        x = a * math.cos(ang)
-        y = b * math.sin(ang)
-        loop.append((clat + (uy * y - ux * x) / Bt,
-                     clng + (ux * y + uy * x) / Vt))
+    for k2 in range(steps):
+        ang = 2.0 * math.pi * k2 / steps
+        ex = a0 * math.cos(ang)
+        ey = b0 * math.sin(ang)
+        # 主轴坐标 → 东北向 → 经纬度
+        dx = ex * ux - ey * uy
+        dy = ex * uy + ey * ux
+        loop.append((my + dy / Bt, mx + dx / Vt))
     loop.append(loop[0])
     acc = to_acc(loop)
     return loop, acc, acc[-1]

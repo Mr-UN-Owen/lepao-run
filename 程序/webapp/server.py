@@ -773,25 +773,54 @@ def _stadium_loop(points, perimeter_m=420.0):
     # 投影到主轴坐标
     px = [xs[i] * ct + ys[i] * st for i in range(n)]
     py = [-xs[i] * st + ys[i] * ct for i in range(n)]
-    a0 = max(max(abs(v) for v in px) * 1.04, 12.0)
-    b0 = max(max(abs(v) for v in py) * 1.04, 25.0)
-    # 不再为了凑目标周长而放大椭圆：椭圆贴合打卡点的实际分布，
-    # 周长小就跑多几圈（2.1 km / 250 m ≈ 8 圈），点距轨迹更近。
-    need = perimeter_m / math.pi
-    if a0 + b0 < need * 0.55:          # 只有明显过小才适度放大
-        k = (need * 0.55) / (a0 + b0)
-        a0 *= k
-        b0 *= k
+    # 椭圆略小于点的分布（0.88 倍），让打卡点落在椭圆外侧，
+    # 再用局部外凸把轨迹推到点上 —— 这样凸起是向外的，形状才是「椭圆 + 小鼓包」
+    a0 = max(max(abs(v) for v in px) * 0.88, 12.0)
+    b0 = max(max(abs(v) for v in py) * 0.88, 22.0)
+    # 不做任何放大：椭圆严格贴合打卡点分布（0.88 倍），周长小就跑多几圈。
+    # 一旦放大，打卡点会全部落进椭圆内部，外凸逻辑就失效了。
 
     # 主轴方向（米制单位向量）
     ux, uy = ct, st
+
+    # ---- 局部外凸：椭圆主体不动，只在「离椭圆远」的打卡点位置鼓起一小段 ----
+    # 对每个点求它在椭圆上的最近角度，再算它离椭圆的距离；
+    # 距离超过阈值就在该角度附近加一个余弦窗凸起，让轨迹鼓出去经过这个点。
+    bumps = []
+    for i in range(n):
+        qx, qy = px[i], py[i]              # 该点在主轴坐标系里的位置
+        # 点在椭圆内部的不凸（凸了会向内凹，把椭圆啃出缺口）
+        if (qx / a0) ** 2 + (qy / b0) ** 2 <= 1.0:
+            continue
+        tq = math.atan2(qy / b0 if b0 else 0.0, qx / a0 if a0 else 0.0)
+        ex0 = a0 * math.cos(tq)
+        ey0 = b0 * math.sin(tq)
+        vx, vy = qx - ex0, qy - ey0         # 椭圆点 → 打卡点 的方向
+        gap = math.hypot(vx, vy)
+        if gap > 6.0 and gap > 1e-6:        # 6 米以内不用鼓
+            # 沿「点到椭圆」的方向推，不是径向
+            bumps.append((tq, vx, vy, min(math.pi / max(n, 2) * 0.55, 0.20)))
+
     loop = []
-    steps = 200
+    steps = 480
     for k2 in range(steps):
         ang = 2.0 * math.pi * k2 / steps
         ex = a0 * math.cos(ang)
         ey = b0 * math.sin(ang)
-        # 主轴坐标 → 东北向 → 经纬度
+        # 叠加所有凸起：余弦窗 0.5+0.5cos(π·d/w)，端点处为 0，不会有尖角
+        ox = oy = 0.0
+        for tq, vx, vy, w in bumps:
+            dth = ang - tq
+            while dth > math.pi:
+                dth -= 2.0 * math.pi
+            while dth < -math.pi:
+                dth += 2.0 * math.pi
+            if abs(dth) < w:
+                wt = 0.5 + 0.5 * math.cos(math.pi * dth / w)   # 余弦窗，端点归零
+                ox += vx * wt
+                oy += vy * wt
+        ex += ox
+        ey += oy
         dx = ex * ux - ey * uy
         dy = ex * uy + ey * ux
         loop.append((my + dy / Bt, mx + dx / Vt))

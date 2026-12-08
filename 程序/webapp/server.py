@@ -783,44 +783,13 @@ def _stadium_loop(points, perimeter_m=420.0):
     # 主轴方向（米制单位向量）
     ux, uy = ct, st
 
-    # ---- 局部外凸：椭圆主体不动，只在「离椭圆远」的打卡点位置鼓起一小段 ----
-    # 对每个点求它在椭圆上的最近角度，再算它离椭圆的距离；
-    # 距离超过阈值就在该角度附近加一个余弦窗凸起，让轨迹鼓出去经过这个点。
-    bumps = []
-    for i in range(n):
-        qx, qy = px[i], py[i]              # 该点在主轴坐标系里的位置
-        # 点在椭圆内部的不凸（凸了会向内凹，把椭圆啃出缺口）
-        if (qx / a0) ** 2 + (qy / b0) ** 2 <= 1.0:
-            continue
-        tq = math.atan2(qy / b0 if b0 else 0.0, qx / a0 if a0 else 0.0)
-        ex0 = a0 * math.cos(tq)
-        ey0 = b0 * math.sin(tq)
-        vx, vy = qx - ex0, qy - ey0         # 椭圆点 → 打卡点 的方向
-        gap = math.hypot(vx, vy)
-        if gap > 6.0 and gap > 1e-6:        # 6 米以内不用鼓
-            # 沿「点到椭圆」的方向推，不是径向
-            bumps.append((tq, vx, vy, min(math.pi / max(n, 2) * 0.55, 0.20)))
-
+    # 纯椭圆（不做任何凸起/缩放）。离椭圆太远的打卡点，交给 build_run 去支线。
     loop = []
     steps = 480
     for k2 in range(steps):
         ang = 2.0 * math.pi * k2 / steps
         ex = a0 * math.cos(ang)
         ey = b0 * math.sin(ang)
-        # 叠加所有凸起：余弦窗 0.5+0.5cos(π·d/w)，端点处为 0，不会有尖角
-        ox = oy = 0.0
-        for tq, vx, vy, w in bumps:
-            dth = ang - tq
-            while dth > math.pi:
-                dth -= 2.0 * math.pi
-            while dth < -math.pi:
-                dth += 2.0 * math.pi
-            if abs(dth) < w:
-                wt = 0.5 + 0.5 * math.cos(math.pi * dth / w)   # 余弦窗，端点归零
-                ox += vx * wt
-                oy += vy * wt
-        ex += ox
-        ey += oy
         dx = ex * ux - ey * uy
         dy = ex * uy + ey * ux
         loop.append((my + dy / Bt, mx + dx / Vt))
@@ -829,14 +798,55 @@ def _stadium_loop(points, perimeter_m=420.0):
     return loop, acc, acc[-1]
 
 
+def _nearest_on_path(path, lat, lng):
+    """返回 (最近距离米, 最近点索引)。"""
+    best_d, best_i = 1e18, 0
+    for i, (la, ln) in enumerate(path):
+        d = haversine_m(lat, lng, la, ln)
+        if d < best_d:
+            best_d, best_i = d, i
+    return best_d, best_i
+
+
+def _build_detours(loop, points, threshold_m=12.0):
+    """对离主轨迹太远的打卡点，构造「出去—经过点—回来」的支线段。
+
+    支线只走一次（放在轨迹开头），主椭圆完全不变。
+    往返用一点横向偏移，避免完全重叠成一条线。
+    """
+    segs = []
+    for pt in points:
+        d, idx = _nearest_on_path(loop, pt["lat"], pt["lng"])
+        if d <= threshold_m:
+            continue
+        a_lat, a_lng = loop[idx]
+        # 往返回路各偏 3 米，形成细长的「舌头」而不是重叠直线
+        mid_lat = (a_lat + pt["lat"]) / 2.0
+        mid_lng = (a_lng + pt["lng"]) / 2.0
+        dlat = pt["lat"] - a_lat
+        dlng = pt["lng"] - a_lng
+        # 垂直方向偏移
+        ox = -dlng * 0.00003
+        oy = dlat * 0.00003
+        segs.append([
+            (a_lat, a_lng),
+            (mid_lat + oy, mid_lng + ox),
+            (pt["lat"], pt["lng"]),
+            (mid_lat - oy, mid_lng - ox),
+            (a_lat, a_lng),
+        ])
+    return segs
+
+
 def build_run(points, target_km, pace, seed=None):
     """生成一条"像真人跑"的轨迹。
 
-    关键：**按时间采样（1 Hz）而不是按距离采样**。
-    速度由 realism.speed_curve 给出（含热身/冷却/±6% 抖动/偶发停顿），
-    再沿跑道弧长推进 → 点间距、时间轴、步频分布自然变得不规则。
+    结构：
+      前段（只走一次）—— 对每个离主轨迹太远的打卡点，支一条线出去经过它再回来
+      后段 —— 纯椭圆，循环 N 圈
 
-    返回 (pts, km, used, speeds)，pts 元素：{"a":lat, "o":lng, "t":秒}
+    速度由 realism.speed_curve 给出（含热身/冷却/±6% 抖动/偶发停顿），
+    按时间采样（1 Hz）沿路径推进。
     """
     import bisect
     import math as _m
@@ -844,43 +854,63 @@ def build_run(points, target_km, pace, seed=None):
     from lepao import realism
 
     rnd = _rnd.Random(seed)
-    # 每圈周长：按目标距离取 5 圈左右，限制在 300~800 m（跑道量级）
     target_m = float(target_km) * 1000.0
     perimeter = min(800.0, max(300.0, target_m / 5.0))
     loop, acc, per = _stadium_loop(points, perimeter_m=perimeter)
-    base_v = 1000.0 / float(pace)                 # m/s
+
+    # ---- 支线：拼成一条独立的路径，只走一次 ----
+    segs = _build_detours(loop, points)
+    detour = []
+    for seg in segs:
+        detour.extend(seg)
+    detour_acc = [0.0]
+    for i in range(1, len(detour)):
+        detour_acc.append(detour_acc[-1] + haversine_m(
+            detour[i - 1][0], detour[i - 1][1], detour[i][0], detour[i][1]))
+    detour_len = detour_acc[-1] if detour else 0.0
+
+    base_v = 1000.0 / float(pace)
     total_s = max(int(target_m / base_v), 30)
     speeds = realism.speed_curve(base_v, total_s, rnd)
 
     noise_m = float(realism.REALISM["gps_noise_m"])
     drift_m = float(realism.REALISM["lap_drift_m"])
 
-    nz = [0.0, 0.0]          # 平滑后的 GPS 偏移（米）
+    nz = [0.0, 0.0]
     pts = []
     cum = 0.0
     for t, v in enumerate(speeds):
         cum += v
-        s0 = cum % per
-        lap = int(cum // per)
-        i = bisect.bisect_right(acc, s0) - 1
-        i = max(0, min(i, len(loop) - 2))
-        seg = acc[i + 1] - acc[i]
-        f = (s0 - acc[i]) / seg if seg > 0 else 0.0
-        lat = loop[i][0] + (loop[i + 1][0] - loop[i][0]) * f
-        lng = loop[i][1] + (loop[i + 1][1] - loop[i][1]) * f
-        # 每圈横向漂移（真人不会踩同一条线）
-        if drift_m:
-            off = drift_m * (((lap % 3) - 1) / 1.5)
-            lat += off / 111320.0
-        # GPS 噪声：一阶自回归（0.75 保留 + 0.25 新值）
-        # 逐点独立随机会让相邻点跳 ±2*noise，画出来是锯齿；
-        # 真实 GPS 误差有相关性，平滑后轨迹线才是连续的一条。
+        if detour_len and cum <= detour_len:
+            # 前段：沿支线走
+            s0 = cum
+            i = bisect.bisect_right(detour_acc, s0) - 1
+            i = max(0, min(i, len(detour) - 2))
+            seg = detour_acc[i + 1] - detour_acc[i]
+            f = (s0 - detour_acc[i]) / seg if seg > 0 else 0.0
+            lat = detour[i][0] + (detour[i + 1][0] - detour[i][0]) * f
+            lng = detour[i][1] + (detour[i + 1][1] - detour[i][1]) * f
+            lap = 0
+        else:
+            # 后段：循环纯椭圆
+            s0 = (cum - detour_len) % per
+            lap = int((cum - detour_len) // per)
+            i = bisect.bisect_right(acc, s0) - 1
+            i = max(0, min(i, len(loop) - 2))
+            seg = acc[i + 1] - acc[i]
+            f = (s0 - acc[i]) / seg if seg > 0 else 0.0
+            lat = loop[i][0] + (loop[i + 1][0] - loop[i][0]) * f
+            lng = loop[i][1] + (loop[i + 1][1] - loop[i][1]) * f
+            if drift_m:
+                off = drift_m * (((lap % 3) - 1) / 1.5)
+                lat += off / 111320.0
+        # GPS 噪声：一阶自回归
         nz[0] = 0.75 * nz[0] + 0.25 * rnd.uniform(-noise_m, noise_m)
         nz[1] = 0.75 * nz[1] + 0.25 * rnd.uniform(-noise_m, noise_m)
         lat += nz[0] / 111320.0
         lng += nz[1] / (111320.0 * _m.cos(_m.radians(lat)))
         pts.append({"a": round(lat, 6), "o": round(lng, 6), "t": t})
-        if cum >= target_m:
+        if cum >= target_m + detour_len:
             break
 
     real_m = 0.0
